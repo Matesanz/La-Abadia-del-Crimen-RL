@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import copy
 import json
 import math
 import multiprocessing as mp
@@ -380,13 +381,16 @@ def main() -> None:
 
     red = (carga_red(a.desde, d) if a.desde else Red().to(d))
     madre = carga_red(a.desde, d).eval() if a.desde and a.ancla else None
+    media = copy.deepcopy(red).eval()  # la media de los últimos minutos baila menos que la red de un momento dado
     opt = torch.optim.Adam(red.parameters(), lr=a.ritmo, eps=1e-5)
     caminos = Caminos()
     archivo, logros, conteos, total = Archivo(), Logros(400_000, d), collections.Counter(), 0
     if a.seguir:
         with ultimo.open("rb") as f:
             todo = pickle.load(f)
-        red.load_state_dict(todo["red"]), opt.load_state_dict(todo["opt"]), logros.recupera(todo["logros"])
+        for g in todo["opt"]["param_groups"]:
+            g["lr"] = a.ritmo
+        red.load_state_dict(todo["red"]), media.load_state_dict(todo.get("media", todo["red"])), opt.load_state_dict(todo["opt"]), logros.recupera(todo["logros"])
         archivo.__dict__.update(todo["archivo"])
         archivo.celdas = {c: x if len(x) == 4 else (*x, 9999) for c, x in archivo.celdas.items()}
         conteos, total = todo["conteos"], todo["total"]
@@ -408,8 +412,8 @@ def main() -> None:
                 logros.mete(clave, q["casillas"][i : i + m], q["estado"][i : i + m], q["accion"][i : i + m], q["retorno"][i : i + m])
 
     def guarda() -> None:
-        torch.save(red.state_dict(), carpeta / "red.pt")
-        todo = dict(red=red.state_dict(), opt=opt.state_dict(), logros=logros.guarda(), conteos=conteos, total=total, caminos=vars(caminos),
+        torch.save(red.state_dict(), carpeta / "red.pt"), torch.save(media.state_dict(), carpeta / "media.pt")
+        todo = dict(red=red.state_dict(), media=media.state_dict(), opt=opt.state_dict(), logros=logros.guarda(), conteos=conteos, total=total, caminos=vars(caminos),
                     archivo={k: getattr(archivo, k) for k in ("celdas", "visitas", "logros")})
         with (carpeta / "ultimo.tmp").open("wb") as f:
             pickle.dump(todo, f, protocol=5)
@@ -632,6 +636,9 @@ def main() -> None:
                     perdida.backward()
                     nn.utils.clip_grad_norm_(red.parameters(), 0.5)
                     opt.step()
+            with torch.no_grad():
+                for m, x in zip(media.parameters(), red.parameters()):
+                    m.lerp_(x, 0.003)
             archivo.prepara()
             relojes['aprender'] += time.perf_counter() - t2
 
