@@ -196,6 +196,21 @@ class Red(nn.Module):
         return self.pi(t), self.vf(t).squeeze(1)
 
 
+class Pareja(nn.Module):
+    """Una red juega y otra, aparte, valora. Así, aprender a valorar no estropea cómo juega."""
+
+    def __init__(self, actor: Red, critico: Red) -> None:
+        super().__init__()
+        self.actor, self.critico = actor, critico
+
+    def forward(self, casillas: torch.Tensor, e: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.actor(casillas, e)[0], self.critico(casillas, e)[1]
+
+
+def quien_juega(red: Red | Pareja) -> Red:
+    return red.actor if isinstance(red, Pareja) else red
+
+
 def carga_red(ruta: str | Path, dispositivo: str = "cpu") -> Red:
     d = torch.load(ruta, map_location=dispositivo, weights_only=True)
     red = Red(d["junta.0.weight"].shape[0]).to(dispositivo)
@@ -357,6 +372,7 @@ def main() -> None:
     p.add_argument("--gamma", type=float, default=0.998)
     p.add_argument("--imita", type=int, default=6, help="lotes de tramos propios buenos en cada aprendizaje")
     p.add_argument("--desde", type=Path, help="red.pt de la que parte. Sin esto, empieza sin saber nada")
+    p.add_argument("--critico", type=Path, help="red.pt con la que empieza a valorar. Con esto, jugar y valorar son dos redes")
     p.add_argument("--archivos", type=Path, nargs="*", default=[], help="ultimo.pkl de sus madres: hereda a dónde habían llegado")
     p.add_argument("--ancla", type=float, default=0.0, help="con --desde, cuánto cuesta alejarse de cómo jugaba esa red. Baja hasta cero en --suelta minutos")
     p.add_argument("--ancla-mejor", type=float, default=0.1, help="cuánto cuesta alejarse de la mejor versión de sí misma, medida por dónde acaban sus partidas desde el principio")
@@ -383,6 +399,11 @@ def main() -> None:
     por_fase, por_pista = {"tiempo": (1, 0), "pistas": (0, 4), "juego": (1, 4)}[a.motivo]
 
     red = (carga_red(a.desde, d) if a.desde else Red().to(d))
+    if a.seguir:
+        with ultimo.open("rb") as f:
+            todo = pickle.load(f)
+    if a.critico or a.seguir and "actor.ex.weight" in todo["red"]:
+        red = Pareja(red, carga_red(a.critico, d) if a.critico else Red().to(d))
     madre = carga_red(a.desde, d).eval() if a.desde and a.ancla else None
     media = copy.deepcopy(red).eval()  # la media de los últimos minutos baila menos que la red de un momento dado
     mejor, nota_mejor, medidas = None, -1.0, 0
@@ -391,8 +412,6 @@ def main() -> None:
     caminos = Caminos()
     archivo, logros, conteos, total = Archivo(), Logros(400_000, d), collections.Counter(), 0
     if a.seguir:
-        with ultimo.open("rb") as f:
-            todo = pickle.load(f)
         for g in todo["opt"]["param_groups"]:
             g["lr"] = a.ritmo
         red.load_state_dict(todo["red"]), media.load_state_dict(todo.get("media", todo["red"])), opt.load_state_dict(todo["opt"]), logros.recupera(todo["logros"])
@@ -420,9 +439,9 @@ def main() -> None:
                 logros.mete(clave, q["casillas"][i : i + m], q["estado"][i : i + m], q["accion"][i : i + m], q["retorno"][i : i + m])
 
     def guarda() -> None:
-        torch.save(red.state_dict(), carpeta / "red.pt"), torch.save(media.state_dict(), carpeta / "media.pt")
+        torch.save(quien_juega(red).state_dict(), carpeta / "red.pt"), torch.save(quien_juega(media).state_dict(), carpeta / "media.pt")
         if mejor:
-            torch.save(mejor.state_dict(), carpeta / "mejor.pt")
+            torch.save(quien_juega(mejor).state_dict(), carpeta / "mejor.pt")
         todo = dict(mejor=mejor.state_dict() if mejor else None, nota_mejor=nota_mejor, red=red.state_dict(), media=media.state_dict(), opt=opt.state_dict(), logros=logros.guarda(), conteos=conteos, total=total, caminos=vars(caminos),
                     archivo={k: getattr(archivo, k) for k in ("celdas", "visitas", "logros")})
         with (carpeta / "ultimo.tmp").open("wb") as f:
@@ -646,7 +665,7 @@ def main() -> None:
                             suya = F.log_softmax(mejor(x_c[i], x_e[i])[0], 1)
                         perdida = perdida + a.ancla_mejor * F.kl_div(lp, suya, log_target=True, reduction="batchmean")
                     if calienta:
-                        perdida = F.smooth_l1_loss(red.vf(red.tronco(x_c[i], x_e[i]).detach()).squeeze(1), x_m[i])
+                        perdida = F.smooth_l1_loss(val if isinstance(red, Pareja) else red.vf(red.tronco(x_c[i], x_e[i]).detach()).squeeze(1), x_m[i])
                     opt.zero_grad(set_to_none=True)
                     perdida.backward()
                     nn.utils.clip_grad_norm_(red.parameters(), 0.5)
@@ -673,8 +692,10 @@ def main() -> None:
                     mejor, nota_mejor, medidas = copy.deepcopy(red).eval(), nota, 0
                     print(f"Nueva mejor: {nota:.2f}", flush=True)
                 elif nota < nota_mejor - 3:
-                    red.load_state_dict(mejor.state_dict())
+                    # Recupera cómo jugaba, pero no cómo valoraba, que con los días mejora. Antes de tocar nada, lo reajusta.
+                    quien_juega(red).load_state_dict(quien_juega(mejor).state_dict())
                     opt.state.clear()
+                    a.calienta = tandas + 20
                     medidas = 0
                     print(f"Vuelve a la mejor ({nota_mejor:.2f}): estaba en {nota:.2f}", flush=True)
             archivo.prepara()
