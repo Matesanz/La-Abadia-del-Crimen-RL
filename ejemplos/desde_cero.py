@@ -280,8 +280,8 @@ class Caminos:
         s, n = s + (logrado - s) * max(0.06, 1 / (n + 1)), n + 1
         if n >= 16 and s > 0.35 and self.atras[premio] < len(self.todos[premio][2]):
             self.atras[premio], n = self.atras[premio] * (1.5 if s > 0.8 else 1.15) + 5, 8
-        elif n >= 60 and s < 0.04:
-            self.atras[premio], n = max(20.0, self.atras[premio] * 0.85), 8
+        elif n >= 30 and s < 0.06:
+            self.atras[premio], n = max(20.0, self.atras[premio] * 0.6), 8
         self.sale[premio] = s, n
 
     def elige(self, rng: np.random.Generator) -> tuple[str, int, np.ndarray]:
