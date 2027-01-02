@@ -269,8 +269,9 @@ class Caminos:
         self.atras: dict[str, float] = {}  # de cuántos pasos antes sale
         self.sale: dict[str, tuple[float, int]] = {}  # cada cuánto le sale desde ahí, y en cuántos intentos
 
-    def mete(self, premio: str, nota: float, semilla: int, jugadas: np.ndarray) -> None:
-        if premio not in self.todos or nota > self.todos[premio][0]:
+    def mete(self, premio: str, nota: float, semilla: int, jugadas: np.ndarray, renueva: bool = False) -> None:
+        """`renueva`: la guarda aunque no sea la mejor, para practicar cómo llega de verdad y no un golpe de suerte."""
+        if premio not in self.todos or nota > self.todos[premio][0] or renueva:
             self.todos[premio] = nota, semilla, jugadas.copy()
             self.atras.setdefault(premio, 20.0)
             self.sale.setdefault(premio, (0.0, 0))
@@ -349,6 +350,7 @@ def main() -> None:
     p.add_argument("--obsequium", type=float, help="premio por punto de obsequium ganado o perdido. Por defecto, 0 con --motivo pistas y 0.02 con los demás")
     p.add_argument("--continuadas", type=float, default=0.6, help="qué parte de las partidas continúa una propia")
     p.add_argument("--aburre", type=int, help="pasos sin pisar nada raro tras los que una partida continuada se deja y se prueba en otro sitio. Por defecto, 250 con --motivo pistas y nunca con los demás")
+    p.add_argument("--fallos", type=float, default=0.2, help="qué parte de las partidas retoma, un rato antes de perder, una de las últimas jugadas desde el principio")
     p.add_argument("--caminos", type=float, default=0.4, help="qué parte de las partidas practica, de atrás adelante, las propias que llegaron a un premio")
     p.add_argument("--entropia", type=float, default=0.01)
     p.add_argument("--ritmo", type=float, default=2.5e-4)
@@ -384,6 +386,7 @@ def main() -> None:
     madre = carga_red(a.desde, d).eval() if a.desde and a.ancla else None
     media = copy.deepcopy(red).eval()  # la media de los últimos minutos baila menos que la red de un momento dado
     mejor, nota_mejor, medidas = None, -1.0, 0
+    fallos = collections.deque(maxlen=150)
     opt = torch.optim.Adam(red.parameters(), lr=a.ritmo, eps=1e-5)
     caminos = Caminos()
     archivo, logros, conteos, total = Archivo(), Logros(400_000, d), collections.Counter(), 0
@@ -455,7 +458,12 @@ def main() -> None:
     def manda(k: int) -> None:
         nonlocal continuadas
         camino[k] = None
-        if caminos.todos and rng.random() < a.caminos:
+        if fallos and rng.random() < a.fallos:
+            semilla[k], j = fallos[rng.integers(len(fallos))]
+            j = j[: max(0, len(j) - int(rng.integers(100, 1600)))]
+            salida[k], edad[k], ciegos[k] = -1, 9999 if len(j) else 0, 0
+            continuadas += 1
+        elif caminos.todos and rng.random() < a.caminos:
             camino[k], semilla[k], j = caminos.elige(rng)
             salida[k], edad[k], ciegos[k] = -1, 9999 if len(j) else 0, 0
             continuadas += 1
@@ -547,7 +555,7 @@ def main() -> None:
                     if por_pista and nuevas[i]:
                         hitos += [f"pista {1 << b:#06x}" for b in range(16) if (fila[IBONUS] & ~previo[k, IBONUS]) >> b & 1]
                     for hito in hitos:
-                        caminos.mete(hito, float(fila[IOBS]) - pasos[k] / 200, semilla[k], jugadas[k, : pasos[k]])
+                        caminos.mete(hito, float(fila[IOBS]) - pasos[k] / 200, semilla[k], jugadas[k, : pasos[k]], desde0[k] and rng.random() < 0.05)
                         if hito == camino[k]:
                             caminos.apunta(hito, True)
                             camino[k] = None
@@ -563,6 +571,8 @@ def main() -> None:
                     if fin[k]:
                         if desde0[k]:
                             medidas += 1
+                            if not fila[ICOMP]:
+                                fallos.append((semilla[k], jugadas[k, : pasos[k]].copy()))
                             finales.append((int(fila[IFASE]), int(fila[IBONUS]).bit_count(), int(previo[k, IOBS]), int(fila[ICOMP])))
                         if fila[ICOMP]:
                             (carpeta / "ganadas").mkdir(exist_ok=True)
