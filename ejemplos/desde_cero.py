@@ -357,6 +357,7 @@ def main() -> None:
     p.add_argument("--desde", type=Path, help="red.pt de la que parte. Sin esto, empieza sin saber nada")
     p.add_argument("--archivos", type=Path, nargs="*", default=[], help="ultimo.pkl de sus madres: hereda a dónde habían llegado")
     p.add_argument("--ancla", type=float, default=0.0, help="con --desde, cuánto cuesta alejarse de cómo jugaba esa red. Baja hasta cero en --suelta minutos")
+    p.add_argument("--ancla-mejor", type=float, default=0.1, help="cuánto cuesta alejarse de la mejor versión de sí misma, medida por dónde acaban sus partidas desde el principio")
     p.add_argument("--suelta", type=float, default=40)
     p.add_argument("--calienta", type=int, default=0, help="tandas en las que solo aprende a valorar, para no estropear lo que ya sabe la de --desde")
     p.add_argument("--comparte", type=Path, nargs="*", default=[], help="carpetas de otras redes en marcha: cada 10 minutos hereda a dónde han llegado, pero no lo que saben")
@@ -382,6 +383,7 @@ def main() -> None:
     red = (carga_red(a.desde, d) if a.desde else Red().to(d))
     madre = carga_red(a.desde, d).eval() if a.desde and a.ancla else None
     media = copy.deepcopy(red).eval()  # la media de los últimos minutos baila menos que la red de un momento dado
+    mejor, nota_mejor, medidas = None, -1.0, 0
     opt = torch.optim.Adam(red.parameters(), lr=a.ritmo, eps=1e-5)
     caminos = Caminos()
     archivo, logros, conteos, total = Archivo(), Logros(400_000, d), collections.Counter(), 0
@@ -395,6 +397,9 @@ def main() -> None:
         archivo.celdas = {c: x if len(x) == 4 else (*x, 9999) for c, x in archivo.celdas.items()}
         conteos, total = todo["conteos"], todo["total"]
         caminos.__dict__.update(todo.get("caminos", {}))
+        if todo.get("mejor"):
+            mejor, nota_mejor = copy.deepcopy(red), todo["nota_mejor"]
+            mejor.load_state_dict(todo["mejor"])
     for ruta in a.archivos:
         with ruta.open("rb") as f:
             heredado = pickle.load(f)
@@ -413,7 +418,9 @@ def main() -> None:
 
     def guarda() -> None:
         torch.save(red.state_dict(), carpeta / "red.pt"), torch.save(media.state_dict(), carpeta / "media.pt")
-        todo = dict(red=red.state_dict(), media=media.state_dict(), opt=opt.state_dict(), logros=logros.guarda(), conteos=conteos, total=total, caminos=vars(caminos),
+        if mejor:
+            torch.save(mejor.state_dict(), carpeta / "mejor.pt")
+        todo = dict(mejor=mejor.state_dict() if mejor else None, nota_mejor=nota_mejor, red=red.state_dict(), media=media.state_dict(), opt=opt.state_dict(), logros=logros.guarda(), conteos=conteos, total=total, caminos=vars(caminos),
                     archivo={k: getattr(archivo, k) for k in ("celdas", "visitas", "logros")})
         with (carpeta / "ultimo.tmp").open("wb") as f:
             pickle.dump(todo, f, protocol=5)
@@ -555,6 +562,7 @@ def main() -> None:
                         clave0[k] = codigo(*map(int, (fila[IFASE], fila[IFRASE], fila[IBONUS], fila[IALT] // 11, fila[IX] >> 3, fila[IY] >> 3)))
                     if fin[k]:
                         if desde0[k]:
+                            medidas += 1
                             finales.append((int(fila[IFASE]), int(fila[IBONUS]).bit_count(), int(previo[k, IOBS]), int(fila[ICOMP])))
                         if fila[ICOMP]:
                             (carpeta / "ganadas").mkdir(exist_ok=True)
@@ -619,6 +627,10 @@ def main() -> None:
                         with torch.no_grad():
                             suya = F.log_softmax(madre(x_c[i], x_e[i])[0], 1)
                         perdida = perdida + ancla * F.kl_div(lp, suya, log_target=True, reduction="batchmean")
+                    if mejor and a.ancla_mejor:
+                        with torch.no_grad():
+                            suya = F.log_softmax(mejor(x_c[i], x_e[i])[0], 1)
+                        perdida = perdida + a.ancla_mejor * F.kl_div(lp, suya, log_target=True, reduction="batchmean")
                     if calienta:
                         perdida = F.smooth_l1_loss(red.vf(red.tronco(x_c[i], x_e[i]).detach()).squeeze(1), x_m[i])
                     opt.zero_grad(set_to_none=True)
@@ -639,6 +651,18 @@ def main() -> None:
             with torch.no_grad():
                 for m, x in zip(media.parameters(), red.parameters()):
                     m.lerp_(x, 0.003)
+            if medidas >= finales.maxlen and por_fase:
+                # Nota de las últimas 200 partidas desde el principio. Si supera a la mejor, ocupa su sitio; si se ha
+                # estropeado mucho, vuelve a ella.
+                nota = float(np.mean([f + 4 * p * bool(por_pista) for f, p, *_ in finales]))
+                if nota > nota_mejor + 0.2:
+                    mejor, nota_mejor, medidas = copy.deepcopy(red).eval(), nota, 0
+                    print(f"Nueva mejor: {nota:.2f}", flush=True)
+                elif nota < nota_mejor - 3:
+                    red.load_state_dict(mejor.state_dict())
+                    opt.state.clear()
+                    medidas = 0
+                    print(f"Vuelve a la mejor ({nota_mejor:.2f}): estaba en {nota:.2f}", flush=True)
             archivo.prepara()
             relojes['aprender'] += time.perf_counter() - t2
 
