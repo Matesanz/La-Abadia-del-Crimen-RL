@@ -429,11 +429,15 @@ def main() -> None:
             pickle.dump(todo, f, protocol=5)
         (carpeta / "ultimo.tmp").replace(ultimo)
         with (carpeta / "celdas.tmp").open("wb") as f:
-            pickle.dump(archivo.celdas, f, protocol=5)
+            pickle.dump((archivo.celdas, caminos.todos), f, protocol=5)
         (carpeta / "celdas.tmp").replace(carpeta / "celdas.pkl")
         for otra in a.comparte:
             if (suyas := otra / "celdas.pkl").exists():
-                archivo.hereda(pickle.loads(suyas.read_bytes()))
+                sus_celdas, sus_caminos = pickle.loads(suyas.read_bytes())
+                archivo.hereda(sus_celdas)
+                for premio, camino_ in sus_caminos.items():
+                    if por_pista and premio.startswith("pista"):
+                        caminos.mete(premio, *camino_)
                 archivo.prepara()
 
     # Lo jugado en esta tanda, y por partida lo que hace falta para archivarla y repetir sus tramos.

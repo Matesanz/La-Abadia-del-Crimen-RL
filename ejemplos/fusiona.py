@@ -25,6 +25,8 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     p.add_argument("--tiempo", type=Path, required=True)
     p.add_argument("--pistas", type=Path, required=True)
+    p.add_argument("--red", default="media.pt", help="qué versión de la de tiempo se copia: red.pt, media.pt o mejor.pt")
+    p.add_argument("--temperatura", type=float, default=0.7, help="por debajo de 1, copia a la de tiempo jugando más segura")
     p.add_argument("--nombre", required=True)
     p.add_argument("--minutos", type=float, default=15)
     p.add_argument("--partidas", type=int, default=80)
@@ -40,7 +42,7 @@ def main() -> None:
     torch.set_num_threads(2)
     rng = np.random.default_rng(0)
 
-    madre, hija = carga_red(a.tiempo / "red.pt", d).eval(), Red().to(d)
+    madre, hija = carga_red(a.tiempo / a.red, d).eval(), Red().to(d)
     opt = torch.optim.Adam(hija.parameters(), lr=5e-4)
     archivo, tramos = Archivo(), {}
     for nombre, carpeta in (("tiempo", a.tiempo), ("pistas", a.pistas)):
@@ -79,7 +81,7 @@ def main() -> None:
             vivo = V["vivo"][:, 0] == JUGANDO
             with torch.no_grad():
                 c, e = torch.as_tensor(V["casillas"], device=d), torch.as_tensor(V["estado"], device=d)
-                pm = madre(c, e)[0].softmax(1)
+                pm = (madre(c, e)[0] / a.temperatura).softmax(1)
                 # Al principio juega la madre; poco a poco, la hija.
                 suya = torch.rand(n, device=d) < min(1.0, hecho * 2)
                 ph = hija(c, e)[0].softmax(1)
