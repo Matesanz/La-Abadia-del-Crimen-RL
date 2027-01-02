@@ -355,6 +355,8 @@ def main() -> None:
     p.add_argument("--imita", type=int, default=6, help="lotes de tramos propios buenos en cada aprendizaje")
     p.add_argument("--desde", type=Path, help="red.pt de la que parte. Sin esto, empieza sin saber nada")
     p.add_argument("--archivos", type=Path, nargs="*", default=[], help="ultimo.pkl de sus madres: hereda a dónde habían llegado")
+    p.add_argument("--ancla", type=float, default=0.0, help="con --desde, cuánto cuesta alejarse de cómo jugaba esa red. Baja hasta cero en --suelta minutos")
+    p.add_argument("--suelta", type=float, default=40)
     p.add_argument("--calienta", type=int, default=0, help="tandas en las que solo aprende a valorar, para no estropear lo que ya sabe la de --desde")
     p.add_argument("--comparte", type=Path, nargs="*", default=[], help="carpetas de otras redes en marcha: cada 10 minutos hereda a dónde han llegado, pero no lo que saben")
     p.add_argument("--semilla", type=int, default=0)
@@ -377,6 +379,7 @@ def main() -> None:
     por_fase, por_pista = {"tiempo": (1, 0), "pistas": (0, 4), "juego": (1, 4)}[a.motivo]
 
     red = (carga_red(a.desde, d) if a.desde else Red().to(d))
+    madre = carga_red(a.desde, d).eval() if a.desde and a.ancla else None
     opt = torch.optim.Adam(red.parameters(), lr=a.ritmo, eps=1e-5)
     caminos = Caminos()
     archivo, logros, conteos, total = Archivo(), Logros(400_000, d), collections.Counter(), 0
@@ -392,6 +395,7 @@ def main() -> None:
         with ruta.open("rb") as f:
             heredado = pickle.load(f)
         archivo.hereda(heredado["archivo"]["celdas"])
+        conteos.update(heredado["conteos"])  # lo que ellas ya vieron no es nuevo
         suyos = heredado.get("caminos", {"todos": {}})
         for premio, camino_ in suyos["todos"].items():
             if por_fase and premio.startswith("momento") or por_pista and premio.startswith("pista"):
@@ -593,6 +597,7 @@ def main() -> None:
             red.train()
             validos = torch.nonzero(B_ok.flatten()).squeeze(1)
             x_c, x_e, x_a, x_lp, x_g, x_m = (x.flatten(0, 1) for x in (B_c, B_e, B_a.long(), B_lp, ventaja, meta))
+            ancla = a.ancla * max(0.0, 1 - (time.time() - t0) / (a.suelta * 60)) if madre else 0.0
             entropias, calienta = [], a.calienta > tandas
             tandas += 1
             for _ in range(4):
@@ -606,6 +611,10 @@ def main() -> None:
                     razon = (lp.gather(1, x_a[i, None])[:, 0] - x_lp[i]).exp()
                     ent = -(lp.exp() * lp).sum(1).mean()
                     perdida = -torch.min(razon * g, razon.clamp(0.8, 1.2) * g).mean() + 0.5 * F.smooth_l1_loss(val, x_m[i]) - a.entropia * ent
+                    if ancla:
+                        with torch.no_grad():
+                            suya = F.log_softmax(madre(x_c[i], x_e[i])[0], 1)
+                        perdida = perdida + ancla * F.kl_div(lp, suya, log_target=True, reduction="batchmean")
                     if calienta:
                         perdida = F.smooth_l1_loss(red.vf(red.tronco(x_c[i], x_e[i]).detach()).squeeze(1), x_m[i])
                     opt.zero_grad(set_to_none=True)
